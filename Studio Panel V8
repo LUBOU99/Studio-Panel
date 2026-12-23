@@ -1,0 +1,1958 @@
+-- LocalScript (StarterPlayerScripts, StarterGui ou exécuteur)
+-- Lien "raw" de CE script : nécessaire pour la téléportation et le Reset
+local SOURCE_URL = ""
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local STATE_KEY = "__InspiredModernGUI_SessionState"
+local SOURCE_KEY = "__InspiredModernGUI_Source"
+local MODULES_KEY = "__InspiredModernGUI_SavedModules"
+local BOOT_LOCK_KEY = "__InspiredModernGUI_BootLock"
+
+-- Diagnostic console : mets DEBUG = false pour couper les logs
+local DEBUG = true
+local LOG_PREFIX = "[StudioPanel] "
+local function dlog(fmt: string, ...: any)
+	if DEBUG then
+		print(LOG_PREFIX .. string.format(fmt, ...))
+	end
+end
+local function dwarn(fmt: string, ...: any)
+	warn(LOG_PREFIX .. string.format(fmt, ...))
+end
+local function countKeys(t: any): number
+	local n = 0
+	if type(t) == "table" then
+		for _ in pairs(t) do
+			n += 1
+		end
+	end
+	return n
+end
+
+local function getGlobalStore(): { [string]: any }?
+	local okEnv, env = pcall(function()
+		local fn = (getfenv and (getfenv() :: any).getgenv) or (getgenv :: any)
+		return type(fn) == "function" and fn() or nil
+	end)
+	if okEnv and type(env) == "table" then
+		return env
+	end
+	local okShared, sh = pcall(function()
+		return shared
+	end)
+	if okShared and type(sh) == "table" then
+		return sh
+	end
+	return nil
+end
+
+local globalStore = getGlobalStore()
+local storeKind = (globalStore == nil and "aucun") or (globalStore == shared and "shared (session seulement)") or "getgenv"
+dlog("Démarrage — store global : %s", storeKind)
+if globalStore and globalStore[BOOT_LOCK_KEY] then
+	dlog("Boot lock actif : second lancement (<1s) ignoré")
+	return
+end
+if globalStore then
+	globalStore[BOOT_LOCK_KEY] = true
+	task.delay(1.0, function()
+		if globalStore then
+			globalStore[BOOT_LOCK_KEY] = nil
+		end
+	end)
+end
+
+local oldGui = playerGui:FindFirstChild("InspiredModernGUI")
+if oldGui then
+	oldGui:Destroy()
+end
+
+-- ==========================================
+-- 1. PALETTE & PERSISTANCE COULEURS MODULES
+-- ==========================================
+local DEFAULT_COLORS = {
+	WindowBg = Color3.fromRGB(14, 17, 22),
+	SidebarBg = Color3.fromRGB(16, 20, 27),
+	CardBg = Color3.fromRGB(22, 27, 36),
+	RowHover = Color3.fromRGB(28, 34, 45),
+	ActiveTabBg = Color3.fromRGB(25, 34, 48),
+	InputBg = Color3.fromRGB(12, 15, 20),
+	Border = Color3.fromRGB(32, 39, 52),
+	Accent = Color3.fromRGB(76, 138, 255),
+	Success = Color3.fromRGB(72, 168, 118),
+	Danger = Color3.fromRGB(218, 82, 82),
+	TextMain = Color3.fromRGB(238, 242, 248),
+	TextSub = Color3.fromRGB(132, 143, 162),
+	TextMuted = Color3.fromRGB(92, 102, 120),
+}
+
+local C = table.clone(DEFAULT_COLORS)
+
+local DEFAULT_WIDTH = 820
+local DEFAULT_HEIGHT = 500
+local MIN_WIDTH = 560
+local MIN_HEIGHT = 380
+local MAX_WIDTH = 1400
+local MAX_HEIGHT = 950
+
+local PROTECTED_TABS = {
+	FAK = true,
+	Settings = true,
+	Load = true,
+}
+
+local AI_MODULE_PROMPT = [===[Écris un module Roblox Luau autonome conçu pour être exécuté à chaud dans l'onglet "Load" de mon GUI ("InspiredModernGUI").
+
+Règles d'intégration obligatoires :
+1. Enregistre l'onglet via `Gui.AddCategory(nom, icone, function(page) ... end, function() ... end)` :
+   - `page` est un `Frame` déjà rattaché au contenu principal.
+   - Passe toujours une fonction `onUnload` (4e argument) pour déconnecter tes connexions (`RBXScriptConnection`), arrêter tes boucles `RunService` et nettoyer les objets créés dans `workspace` ou sur le personnage quand l'utilisateur clique sur "Unload".
+2. Utilise la palette et les helpers déjà disponibles dans l'environnement :
+   - Couleurs : `Gui.Colors.WindowBg`, `Gui.Colors.SidebarBg`, `Gui.Colors.CardBg`, `Gui.Colors.ActiveTabBg`, `Gui.Colors.InputBg`, `Gui.Colors.Border`, `Gui.Colors.Accent`, `Gui.Colors.Success`, `Gui.Colors.Danger`, `Gui.Colors.TextMain`, `Gui.Colors.TextSub`, `Gui.Colors.TextMuted`.
+   - Helpers UI : `addCorner(inst, radius?)`, `addStroke(inst, color?, thickness?)`, `addPadding(inst, t?, b?, l?, r?)`, `addSizeConstraint(inst, minW, maxW, minH, maxH)`.
+   - Autres fonctions utiles : `Gui.SelectTab(name)`, `Gui.UnloadCategory(name)`, `Gui.ApplyTheme()`.
+3. Écris du code Luau propre, typé quand utile, sans dépendre de variables globales externes non déclarées, et ne renvoie pas tout le script GUI principal.
+
+Voici ce que je veux que le module fasse : [DÉCRIS TON MODULE ICI]]===]
+
+local function addCorner(inst: GuiObject, radius: number?)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius or 8)
+	c.Parent = inst
+	return c
+end
+
+local function addStroke(inst: GuiObject, color: Color3?, thickness: number?)
+	local s = Instance.new("UIStroke")
+	s.Color = color or C.Border
+	s.Thickness = thickness or 1
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = inst
+	return s
+end
+
+local function addPadding(inst: GuiObject, t: number?, b: number?, l: number?, r: number?)
+	local p = Instance.new("UIPadding")
+	p.PaddingTop = UDim.new(0, t or 8)
+	p.PaddingBottom = UDim.new(0, b or 8)
+	p.PaddingLeft = UDim.new(0, l or 10)
+	p.PaddingRight = UDim.new(0, r or 10)
+	p.Parent = inst
+	return p
+end
+
+local function addSizeConstraint(inst: GuiObject, minW: number, maxW: number, minH: number, maxH: number)
+	local sc = Instance.new("UISizeConstraint")
+	sc.MinSize = Vector2.new(minW, minH)
+	sc.MaxSize = Vector2.new(maxW, maxH)
+	sc.Parent = inst
+	return sc
+end
+
+-- ==========================================
+-- 2. PERSISTANCE SESSION & MODULES
+-- ==========================================
+local toggleGuiKey = Enum.KeyCode.RightShift
+local keepModules = true -- garder les modules à la relance (ON par défaut)
+
+local savedModules: { [string]: { code: string, icon: string } } = {}
+if globalStore and type(globalStore[MODULES_KEY]) == "table" then
+	for k, v in pairs(globalStore[MODULES_KEY]) do
+		if type(k) == "string" and type(v) == "table" and type(v.code) == "string" then
+			savedModules[k] = {
+				code = v.code,
+				icon = type(v.icon) == "string" and v.icon or "◆",
+			}
+		end
+	end
+end
+
+local savedSession = (globalStore and globalStore[STATE_KEY]) or nil
+if type(savedSession) == "table" and savedSession.userId == player.UserId then
+	if type(savedSession.keepModules) == "boolean" then
+		keepModules = savedSession.keepModules
+	end
+end
+-- Sauvegarde des modules dans un .txt (table unique : limite de locals Luau)
+local ModuleFile = { name = "StudioPanel_modules.txt" }
+ModuleFile.ok = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+
+function ModuleFile.load()
+	if not ModuleFile.ok then
+		warn("[StudioPanel] writefile indisponible : modules gardés pour la session seulement")
+		return
+	end
+	table.clear(savedModules) -- le fichier fait foi
+	local ok, err = pcall(function()
+		if not isfile(ModuleFile.name) then
+			return
+		end
+		local data = game:GetService("HttpService"):JSONDecode(readfile(ModuleFile.name))
+		keepModules = data.keepModules ~= false
+		for name, entry in pairs(data.modules or {}) do
+			if type(entry) == "table" and type(entry.code) == "string" then
+				savedModules[name] = { code = entry.code, icon = entry.icon or "◆" }
+			end
+		end
+	end)
+	if not ok then
+		warn("[StudioPanel] lecture du .txt impossible : " .. tostring(err))
+		pcall(function()
+			writefile(ModuleFile.name .. ".bak", readfile(ModuleFile.name))
+		end)
+	end
+end
+
+function ModuleFile.save()
+	if not ModuleFile.ok then
+		return
+	end
+	local ok, err = pcall(function()
+		writefile(ModuleFile.name, game:GetService("HttpService"):JSONEncode({
+			keepModules = keepModules,
+			modules = keepModules and savedModules or {},
+		}))
+	end)
+	if not ok then
+		warn("[StudioPanel] écriture du .txt impossible : " .. tostring(err))
+	end
+end
+
+function ModuleFile.delete()
+	if not ModuleFile.ok then
+		return
+	end
+	pcall(function()
+		if type(delfile) == "function" then
+			if isfile(ModuleFile.name) then
+				delfile(ModuleFile.name)
+			end
+		else
+			writefile(ModuleFile.name, "{}")
+		end
+	end)
+end
+
+ModuleFile.load()
+if not keepModules then
+	table.clear(savedModules)
+end
+dlog("État chargé — keepModules=%s, %d module(s) sauvegardé(s)", tostring(keepModules), countKeys(savedModules))
+
+local function saveSessionState()
+	ModuleFile.save()
+	if not globalStore then
+		return
+	end
+	globalStore[STATE_KEY] = {
+		userId = player.UserId,
+		keepModules = keepModules,
+	}
+	globalStore[MODULES_KEY] = keepModules and savedModules or {}
+end
+
+local function getQueueOnTeleportFn(): ((string) -> ())?
+	local env = (getfenv and getfenv()) or {}
+	local candidates = {
+		env.queue_on_teleport,
+		env.queueonteleport,
+		globalStore and globalStore.queue_on_teleport,
+		globalStore and globalStore.queueonteleport,
+	}
+	for _, fn in ipairs(candidates) do
+		if type(fn) == "function" then
+			return fn
+		end
+	end
+	return nil
+end
+
+local function resolveReloadSource(): string?
+	if globalStore and type(globalStore[SOURCE_KEY]) == "string" and #globalStore[SOURCE_KEY] > 0 then
+		return globalStore[SOURCE_KEY]
+	end
+	local okSrc, src = pcall(function()
+		if SOURCE_URL ~= "" then
+			return (game :: any):HttpGet(SOURCE_URL)
+		end
+		return script.Source
+	end)
+	if okSrc and type(src) == "string" and #src > 0 then
+		if globalStore then
+			globalStore[SOURCE_KEY] = src
+		end
+		return src
+	end
+	return nil
+end
+
+local function armTeleportReloadSilent()
+	local queueFn = getQueueOnTeleportFn()
+	local sourceCode = resolveReloadSource()
+	if not queueFn or not sourceCode then
+		dwarn("Rechargement après téléport impossible : queue_on_teleport=%s, source=%s", tostring(queueFn ~= nil), tostring(sourceCode ~= nil))
+		return
+	end
+	saveSessionState()
+
+	local modulesPayload = {}
+	for name, entry in pairs(keepModules and savedModules or {}) do
+		table.insert(modulesPayload, string.format(
+			"[%q] = { icon = %q, code = %q }",
+			name,
+			entry.icon,
+			entry.code
+		))
+	end
+
+	local payload = string.format([[
+local g = (getgenv and getgenv()) or shared
+if type(g) == "table" then
+	g[%q] = %q
+	g[%q] = { userId = %d, keepModules = %s }
+	g[%q] = { %s }
+end
+local fn = (loadstring or (getfenv and getfenv().loadstring))
+if type(fn) == "function" then
+	local chunk = fn(%q)
+	if type(chunk) == "function" then
+		chunk()
+	end
+end
+]],
+		SOURCE_KEY,
+		sourceCode,
+		STATE_KEY,
+		player.UserId,
+		tostring(keepModules),
+		MODULES_KEY,
+		table.concat(modulesPayload, ", "),
+		sourceCode
+	)
+	local okQ, errQ = pcall(queueFn, payload)
+	if okQ then
+		dlog("queue_on_teleport armé (%d module(s))", #modulesPayload)
+	else
+		dwarn("queue_on_teleport a échoué : %s", tostring(errQ))
+	end
+end
+
+-- ==========================================
+-- 3. FENÊTRE PRINCIPALE
+-- ==========================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "InspiredModernGUI"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = playerGui
+
+local window = Instance.new("Frame")
+window.Name = "Window"
+window.Size = UDim2.new(0, DEFAULT_WIDTH, 0, DEFAULT_HEIGHT)
+window.Position = UDim2.new(0.5, -DEFAULT_WIDTH / 2, 0.5, -DEFAULT_HEIGHT / 2)
+window.BackgroundColor3 = C.WindowBg
+window.BorderSizePixel = 0
+window.Parent = screenGui
+addCorner(window, 12)
+local windowStroke = addStroke(window, C.Border, 1.5)
+addSizeConstraint(window, MIN_WIDTH, MAX_WIDTH, MIN_HEIGHT, MAX_HEIGHT)
+
+-- Sidebar Gauche
+local sidebar = Instance.new("Frame")
+sidebar.Name = "Sidebar"
+sidebar.Size = UDim2.new(0, 190, 1, 0)
+sidebar.Position = UDim2.new(0, 0, 0, 0)
+sidebar.BackgroundColor3 = C.SidebarBg
+sidebar.BorderSizePixel = 0
+sidebar.ZIndex = 2
+sidebar.Parent = window
+addCorner(sidebar, 12)
+
+local sidebarRightCover = Instance.new("Frame")
+sidebarRightCover.Size = UDim2.new(0, 12, 1, 0)
+sidebarRightCover.Position = UDim2.new(1, -12, 0, 0)
+sidebarRightCover.BackgroundColor3 = C.SidebarBg
+sidebarRightCover.BorderSizePixel = 0
+sidebarRightCover.ZIndex = 2
+sidebarRightCover.Parent = sidebar
+
+local sidebarDivider = Instance.new("Frame")
+sidebarDivider.Size = UDim2.new(0, 1, 1, 0)
+sidebarDivider.Position = UDim2.new(1, 0, 0, 0)
+sidebarDivider.BackgroundColor3 = C.Border
+sidebarDivider.BorderSizePixel = 0
+sidebarDivider.ZIndex = 3
+sidebarDivider.Parent = sidebar
+
+local brandFrame = Instance.new("Frame")
+brandFrame.Size = UDim2.new(1, 0, 0, 58)
+brandFrame.BackgroundTransparency = 1
+brandFrame.ZIndex = 3
+brandFrame.Parent = sidebar
+
+local gridIcon = Instance.new("Frame")
+gridIcon.Size = UDim2.new(0, 22, 0, 22)
+gridIcon.Position = UDim2.new(0, 16, 0.5, -11)
+gridIcon.BackgroundTransparency = 1
+gridIcon.ZIndex = 4
+gridIcon.Parent = brandFrame
+
+local brandTiles: { Frame } = {}
+for row = 0, 1 do
+	for col = 0, 1 do
+		local tile = Instance.new("Frame")
+		tile.Size = UDim2.new(0, 9, 0, 9)
+		tile.Position = UDim2.new(0, col * 12, 0, row * 12)
+		tile.BackgroundColor3 = C.Accent
+		tile.BorderSizePixel = 0
+		tile.ZIndex = 4
+		tile.Parent = gridIcon
+		addCorner(tile, 2)
+		table.insert(brandTiles, tile)
+	end
+end
+
+local brandTitle = Instance.new("TextLabel")
+brandTitle.Size = UDim2.new(1, -52, 1, 0)
+brandTitle.Position = UDim2.new(0, 48, 0, 0)
+brandTitle.BackgroundTransparency = 1
+brandTitle.Text = "Studio Panel"
+brandTitle.TextColor3 = C.TextMain
+brandTitle.Font = Enum.Font.GothamBold
+brandTitle.TextSize = 14
+brandTitle.TextXAlignment = Enum.TextXAlignment.Left
+brandTitle.ZIndex = 4
+brandTitle.Parent = brandFrame
+
+local navContainer = Instance.new("ScrollingFrame")
+navContainer.Name = "NavContainer"
+navContainer.Size = UDim2.new(1, -16, 1, -134)
+navContainer.Position = UDim2.new(0, 8, 0, 64)
+navContainer.BackgroundTransparency = 1
+navContainer.BorderSizePixel = 0
+navContainer.ScrollBarThickness = 3
+navContainer.AutomaticCanvasSize = Enum.AutomaticSize.Y
+navContainer.CanvasSize = UDim2.new(0, 0, 0, 0)
+navContainer.ZIndex = 3
+navContainer.Parent = sidebar
+
+local navLayout = Instance.new("UIListLayout")
+navLayout.Padding = UDim.new(0, 4)
+navLayout.Parent = navContainer
+
+local profileCard = Instance.new("TextButton")
+profileCard.Name = "ProfileCard"
+profileCard.Size = UDim2.new(1, -16, 0, 54)
+profileCard.Position = UDim2.new(0, 8, 1, -62)
+profileCard.BackgroundColor3 = C.CardBg
+profileCard.BorderSizePixel = 0
+profileCard.Text = ""
+profileCard.AutoButtonColor = false
+profileCard.ZIndex = 4
+profileCard.Parent = sidebar
+addCorner(profileCard, 10)
+local profileCardStroke = addStroke(profileCard, C.Border, 1)
+
+local avatarImg = Instance.new("ImageLabel")
+avatarImg.Size = UDim2.new(0, 36, 0, 36)
+avatarImg.Position = UDim2.new(0, 9, 0.5, -18)
+avatarImg.BackgroundColor3 = C.InputBg
+avatarImg.BorderSizePixel = 0
+avatarImg.Image = string.format("rbxthumb://type=AvatarHeadShot&id=%d&w=150&h=150", player.UserId)
+avatarImg.ZIndex = 5
+avatarImg.Parent = profileCard
+addCorner(avatarImg, 18)
+local avatarStroke = addStroke(avatarImg, C.Border, 1)
+
+local profileName = Instance.new("TextLabel")
+profileName.Size = UDim2.new(1, -56, 0, 18)
+profileName.Position = UDim2.new(0, 52, 0, 9)
+profileName.BackgroundTransparency = 1
+profileName.Text = player.Name
+profileName.TextColor3 = C.TextMain
+profileName.Font = Enum.Font.GothamBold
+profileName.TextSize = 12
+profileName.TextTruncate = Enum.TextTruncate.AtEnd
+profileName.TextXAlignment = Enum.TextXAlignment.Left
+profileName.ZIndex = 5
+profileName.Parent = profileCard
+
+local profileSub = Instance.new("TextLabel")
+profileSub.Size = UDim2.new(1, -56, 0, 14)
+profileSub.Position = UDim2.new(0, 52, 0, 28)
+profileSub.BackgroundTransparency = 1
+profileSub.Text = "Account info • Click"
+profileSub.TextColor3 = C.TextMuted
+profileSub.Font = Enum.Font.GothamSemibold
+profileSub.TextSize = 10
+profileSub.TextXAlignment = Enum.TextXAlignment.Left
+profileSub.ZIndex = 5
+profileSub.Parent = profileCard
+
+-- Zone Droite
+local contentArea = Instance.new("Frame")
+contentArea.Name = "ContentArea"
+contentArea.Size = UDim2.new(1, -191, 1, 0)
+contentArea.Position = UDim2.new(0, 191, 0, 0)
+contentArea.BackgroundTransparency = 1
+contentArea.ClipsDescendants = true
+contentArea.ZIndex = 2
+contentArea.Parent = window
+
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, 58)
+topBar.BackgroundTransparency = 1
+topBar.ZIndex = 3
+topBar.Parent = contentArea
+
+local sectionTitle = Instance.new("TextLabel")
+sectionTitle.Size = UDim2.new(1, -80, 1, 0)
+sectionTitle.Position = UDim2.new(0, 22, 0, 0)
+sectionTitle.BackgroundTransparency = 1
+sectionTitle.Text = "FAK"
+sectionTitle.TextColor3 = C.TextMain
+sectionTitle.Font = Enum.Font.GothamBold
+sectionTitle.TextSize = 20
+sectionTitle.TextXAlignment = Enum.TextXAlignment.Left
+sectionTitle.ZIndex = 4
+sectionTitle.Parent = topBar
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 28, 0, 28)
+closeBtn.Position = UDim2.new(1, -38, 0.5, -14)
+closeBtn.BackgroundTransparency = 1
+closeBtn.Text = "✕"
+closeBtn.TextColor3 = C.TextSub
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 14
+closeBtn.ZIndex = 4
+closeBtn.Parent = topBar
+
+local bodyFrame = Instance.new("Frame")
+bodyFrame.Name = "BodyFrame"
+bodyFrame.Size = UDim2.new(1, -36, 1, -70)
+bodyFrame.Position = UDim2.new(0, 18, 0, 62)
+bodyFrame.BackgroundTransparency = 1
+bodyFrame.ClipsDescendants = true
+bodyFrame.ZIndex = 2
+bodyFrame.Parent = contentArea
+
+-- ==========================================
+-- 4. MENU PROFIL (INFOS COMPTE UNIQUEMENT)
+-- ==========================================
+local profileMenu = Instance.new("Frame")
+profileMenu.Name = "ProfileMenu"
+profileMenu.Size = UDim2.new(0, 270, 0, 144)
+profileMenu.Position = UDim2.new(0, 14, 1, -212)
+profileMenu.BackgroundColor3 = C.CardBg
+profileMenu.BorderSizePixel = 0
+profileMenu.Visible = false
+profileMenu.ZIndex = 20
+profileMenu.Parent = window
+addCorner(profileMenu, 10)
+local profileMenuStroke = addStroke(profileMenu, C.Accent, 1.2)
+addPadding(profileMenu, 12, 12, 12, 12)
+
+local menuHeader = Instance.new("Frame")
+menuHeader.Size = UDim2.new(1, 0, 0, 42)
+menuHeader.BackgroundTransparency = 1
+menuHeader.ZIndex = 21
+menuHeader.Parent = profileMenu
+
+local menuAvatar = Instance.new("ImageLabel")
+menuAvatar.Size = UDim2.new(0, 38, 0, 38)
+menuAvatar.Position = UDim2.new(0, 0, 0, 2)
+menuAvatar.BackgroundColor3 = C.InputBg
+menuAvatar.Image = avatarImg.Image
+menuAvatar.ZIndex = 22
+menuAvatar.Parent = menuHeader
+addCorner(menuAvatar, 19)
+local menuAvatarStroke = addStroke(menuAvatar, C.Border, 1)
+
+local menuDisplayName = Instance.new("TextLabel")
+menuDisplayName.Size = UDim2.new(1, -72, 0, 18)
+menuDisplayName.Position = UDim2.new(0, 46, 0, 2)
+menuDisplayName.BackgroundTransparency = 1
+menuDisplayName.Text = player.DisplayName
+menuDisplayName.TextColor3 = C.TextMain
+menuDisplayName.Font = Enum.Font.GothamBold
+menuDisplayName.TextSize = 13
+menuDisplayName.TextTruncate = Enum.TextTruncate.AtEnd
+menuDisplayName.TextXAlignment = Enum.TextXAlignment.Left
+menuDisplayName.ZIndex = 22
+menuDisplayName.Parent = menuHeader
+
+local menuBadge = Instance.new("TextLabel")
+menuBadge.Size = UDim2.new(1, -72, 0, 16)
+menuBadge.Position = UDim2.new(0, 46, 0, 21)
+menuBadge.BackgroundTransparency = 1
+menuBadge.Text = "ACCOUNT"
+menuBadge.TextColor3 = C.TextMuted
+menuBadge.Font = Enum.Font.GothamBold
+menuBadge.TextSize = 10
+menuBadge.TextXAlignment = Enum.TextXAlignment.Left
+menuBadge.ZIndex = 22
+menuBadge.Parent = menuHeader
+
+local closeProfileMenuBtn = Instance.new("TextButton")
+closeProfileMenuBtn.Size = UDim2.new(0, 24, 0, 24)
+closeProfileMenuBtn.Position = UDim2.new(1, -24, 0, 0)
+closeProfileMenuBtn.BackgroundColor3 = C.InputBg
+closeProfileMenuBtn.Text = "✕"
+closeProfileMenuBtn.TextColor3 = C.TextSub
+closeProfileMenuBtn.Font = Enum.Font.GothamBold
+closeProfileMenuBtn.TextSize = 12
+closeProfileMenuBtn.ZIndex = 22
+closeProfileMenuBtn.Parent = menuHeader
+addCorner(closeProfileMenuBtn, 6)
+
+local infoBox = Instance.new("Frame")
+infoBox.Size = UDim2.new(1, 0, 0, 70)
+infoBox.Position = UDim2.new(0, 0, 0, 50)
+infoBox.BackgroundColor3 = C.InputBg
+infoBox.ZIndex = 21
+infoBox.Parent = profileMenu
+addCorner(infoBox, 8)
+local infoBoxStroke = addStroke(infoBox, C.Border, 1)
+addPadding(infoBox, 6, 6, 8, 8)
+
+local infoText = Instance.new("TextLabel")
+infoText.Size = UDim2.new(1, 0, 1, 0)
+infoText.BackgroundTransparency = 1
+infoText.Text = string.format(
+	"Username : @%s\nUserId : %d\nAccount Age : %d days",
+	player.Name,
+	player.UserId,
+	player.AccountAge
+)
+infoText.TextColor3 = C.TextSub
+infoText.Font = Enum.Font.Gotham
+infoText.TextSize = 11
+infoText.TextXAlignment = Enum.TextXAlignment.Left
+infoText.TextYAlignment = Enum.TextYAlignment.Center
+infoText.ZIndex = 22
+infoText.Parent = infoBox
+
+-- ==========================================
+-- 5. NAVIGATION & CATÉGORIES DYNAMIQUES
+-- ==========================================
+type NavTabEntry = {
+	name: string,
+	btn: TextButton,
+	bar: Frame,
+	icon: TextLabel,
+	label: TextLabel,
+	page: GuiObject,
+}
+
+local navTabs: { [string]: NavTabEntry } = {}
+local moduleCleanupCallbacks: { [string]: () -> () } = {}
+local activeTabName: string? = nil
+local refreshLoadedModulesList: (() -> ())? = nil
+
+local function refreshTabVisuals()
+	for name, entry in pairs(navTabs) do
+		local isSelected = (name == activeTabName)
+		entry.btn.BackgroundColor3 = C.ActiveTabBg
+		entry.btn.BackgroundTransparency = isSelected and 0 or 1
+		entry.bar.Visible = isSelected
+		entry.bar.BackgroundColor3 = C.Accent
+		entry.icon.TextColor3 = isSelected and C.TextMain or C.TextSub
+		entry.label.TextColor3 = isSelected and C.TextMain or C.TextSub
+		entry.label.Font = isSelected and Enum.Font.GothamSemibold or Enum.Font.Gotham
+		entry.page.Visible = isSelected
+	end
+end
+
+local function selectTab(name: string)
+	local entry = navTabs[name]
+	if not entry then
+		return
+	end
+	activeTabName = name
+	sectionTitle.Text = name
+	refreshTabVisuals()
+end
+
+local Tracked = { list = {} }
+function Tracked.clean(name: string)
+	local items = Tracked.list[name]
+	Tracked.list[name] = nil
+	for _, item in ipairs(items or {}) do
+		local ok, err = pcall(function()
+			if typeof(item) == "RBXScriptConnection" then
+				item:Disconnect()
+			elseif typeof(item) == "Instance" then
+				item:Destroy()
+			elseif type(item) == "thread" then
+				task.cancel(item)
+			elseif type(item) == "function" then
+				task.spawn(item)
+			end
+		end)
+		if not ok then
+			dwarn("Nettoyage '%s' : %s", name, tostring(err))
+		end
+	end
+end
+
+local function unloadCategory(name: string): boolean
+	if PROTECTED_TABS[name] then
+		return false
+	end
+
+	local cleanup = moduleCleanupCallbacks[name]
+	moduleCleanupCallbacks[name] = nil
+	if type(cleanup) == "function" then
+		-- thread séparé : un onUnload qui attend ne bloque plus le déchargement
+		task.spawn(function()
+			local okC, errC = pcall(cleanup)
+			if not okC then
+				dwarn("Unload '%s' : onUnload a échoué : %s", name, tostring(errC))
+			end
+		end)
+	else
+		dwarn("Unload '%s' : aucun onUnload fourni (connexions/boucles du module NON nettoyées)", name)
+	end
+
+	Tracked.clean(name)
+	savedModules[name] = nil
+	saveSessionState()
+	if not navTabs[name] then
+		dwarn("Unload '%s' : onglet introuvable dans navTabs", name)
+	end
+	dlog("Unload '%s' : retiré des modules sauvegardés (%d restant(s))", name, countKeys(savedModules))
+
+	local entry = navTabs[name]
+	if entry then
+		if entry.page and entry.page.Parent then
+			entry.page.Visible = false
+			entry.page:Destroy()
+		end
+		if entry.btn and entry.btn.Parent then
+			entry.btn:Destroy()
+		end
+		navTabs[name] = nil
+	end
+
+	if activeTabName == name then
+		activeTabName = nil
+		selectTab("FAK")
+	else
+		refreshTabVisuals()
+	end
+
+	if refreshLoadedModulesList then
+		task.defer(refreshLoadedModulesList)
+	end
+	return true
+end
+
+local function runAllCleanups(reason: string)
+	for name in pairs(table.clone(Tracked.list)) do
+		Tracked.clean(name)
+	end
+	local names: { string } = {}
+	for name in pairs(moduleCleanupCallbacks) do
+		table.insert(names, name)
+	end
+	for _, name in ipairs(names) do
+		local cb = moduleCleanupCallbacks[name]
+		moduleCleanupCallbacks[name] = nil
+		if type(cb) == "function" then
+			local ok, err = pcall(cb)
+			if ok then
+				dlog("[%s] onUnload '%s' OK", reason, name)
+			else
+				dwarn("[%s] onUnload '%s' a échoué : %s", reason, name, tostring(err))
+			end
+		end
+	end
+end
+
+local function printDiagnostics()
+	local function sortedKeys(t: any): { string }
+		local out: { string } = {}
+		for k in pairs(t) do
+			table.insert(out, tostring(k))
+		end
+		table.sort(out)
+		return out
+	end
+	local function yn(v: boolean): string
+		return v and "oui" or "non"
+	end
+	local loadedNames: { string } = {}
+	local noCleanup: { string } = {}
+	for name in pairs(navTabs) do
+		if not PROTECTED_TABS[name] then
+			table.insert(loadedNames, name)
+			if type(moduleCleanupCallbacks[name]) ~= "function" then
+				table.insert(noCleanup, name)
+			end
+		end
+	end
+	table.sort(loadedNames)
+	table.sort(noCleanup)
+	local hasLoadstring = type((getfenv and (getfenv() :: any).loadstring) or (loadstring :: any)) == "function"
+	local colorOverrides = 0
+	for k, def in pairs(DEFAULT_COLORS) do
+		local cur = C[k]
+		if cur and (cur.R ~= def.R or cur.G ~= def.G or cur.B ~= def.B) then
+			colorOverrides += 1
+		end
+	end
+	print(LOG_PREFIX .. "===== DIAGNOSTIC =====")
+	print(LOG_PREFIX .. string.format("Store global : %s | loadstring : %s | queue_on_teleport : %s | source rechargeable : %s", storeKind, yn(hasLoadstring), yn(getQueueOnTeleportFn() ~= nil), yn(resolveReloadSource() ~= nil)))
+	print(LOG_PREFIX .. string.format("keepModules : %s | onglet actif : %s | touche : %s | fenêtre visible : %s | couleurs perso : %d", tostring(keepModules), tostring(activeTabName), toggleGuiKey.Name, yn(window.Visible), colorOverrides))
+	print(LOG_PREFIX .. string.format("Onglets chargés (%d) : %s", #loadedNames, table.concat(loadedNames, ", ")))
+	print(LOG_PREFIX .. string.format("Modules sauvegardés en mémoire (%d) : %s", countKeys(savedModules), table.concat(sortedKeys(savedModules), ", ")))
+	print(LOG_PREFIX .. string.format("Modules dans le store (%d) : %s", countKeys(globalStore and globalStore[MODULES_KEY]), globalStore and type(globalStore[MODULES_KEY]) == "table" and table.concat(sortedKeys(globalStore[MODULES_KEY]), ", ") or "-"))
+	print(LOG_PREFIX .. string.format("Callbacks onUnload (%d) : %s", countKeys(moduleCleanupCallbacks), table.concat(sortedKeys(moduleCleanupCallbacks), ", ")))
+	if #noCleanup > 0 then
+		print(LOG_PREFIX .. "⚠ Modules SANS onUnload (non nettoyables) : " .. table.concat(noCleanup, ", "))
+	end
+	print(LOG_PREFIX .. "======================")
+end
+
+local function registerCategory(name: string, iconChar: string, pageFrame: GuiObject, visibleByDefault: boolean?): NavTabEntry
+	addSizeConstraint(pageFrame, 0, 560, 0, 600) -- taille max de chaque page (X, Y)
+	if navTabs[name] then
+		unloadCategory(name)
+	end
+
+	pageFrame.Size = UDim2.new(1, 0, 1, 0)
+	pageFrame.BackgroundTransparency = 1
+	pageFrame.Visible = false
+	pageFrame.ZIndex = 2
+	pageFrame.Parent = bodyFrame
+
+	local btn = Instance.new("TextButton")
+	btn.Name = name .. "NavBtn"
+	btn.Size = UDim2.new(1, 0, 0, 36)
+	btn.BackgroundColor3 = C.ActiveTabBg
+	btn.BackgroundTransparency = 1
+	btn.Text = ""
+	btn.AutoButtonColor = false
+	btn.Visible = (visibleByDefault ~= false)
+	btn.ZIndex = 4
+	btn.Parent = navContainer
+	addCorner(btn, 8)
+
+	local bar = Instance.new("Frame")
+	bar.Size = UDim2.new(0, 3, 0, 18)
+	bar.Position = UDim2.new(0, 5, 0.5, -9)
+	bar.BackgroundColor3 = C.Accent
+	bar.BorderSizePixel = 0
+	bar.Visible = false
+	bar.ZIndex = 5
+	bar.Parent = btn
+	addCorner(bar, 2)
+
+	local icon = Instance.new("TextLabel")
+	icon.Size = UDim2.new(0, 20, 1, 0)
+	icon.Position = UDim2.new(0, 14, 0, 0)
+	icon.BackgroundTransparency = 1
+	icon.Text = iconChar
+	icon.TextColor3 = C.TextSub
+	icon.Font = Enum.Font.GothamBold
+	icon.TextSize = 14
+	icon.ZIndex = 5
+	icon.Parent = btn
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, -42, 1, 0)
+	label.Position = UDim2.new(0, 36, 0, 0)
+	label.BackgroundTransparency = 1
+	label.Text = name
+	label.TextColor3 = C.TextSub
+	label.Font = Enum.Font.Gotham
+	label.TextSize = 12
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.ZIndex = 5
+	label.Parent = btn
+
+	local entry: NavTabEntry = {
+		name = name,
+		btn = btn,
+		bar = bar,
+		icon = icon,
+		label = label,
+		page = pageFrame,
+	}
+	navTabs[name] = entry
+
+	btn.MouseButton1Click:Connect(function()
+		selectTab(name)
+	end)
+
+	refreshTabVisuals()
+	if refreshLoadedModulesList and not PROTECTED_TABS[name] then
+		task.defer(refreshLoadedModulesList)
+	end
+	return entry
+end
+
+-- ==========================================
+-- 6. PAGE FAK (PROMPT IA)
+-- ==========================================
+local fakPage = Instance.new("ScrollingFrame")
+fakPage.Name = "FAKPage"
+fakPage.ScrollBarThickness = 4
+fakPage.AutomaticCanvasSize = Enum.AutomaticSize.Y
+fakPage.CanvasSize = UDim2.new(0, 0, 0, 0)
+
+local fakCard = Instance.new("Frame")
+fakCard.Name = "FakCard"
+fakCard.Size = UDim2.new(0.96, 0, 1, 0)
+fakCard.BackgroundColor3 = C.CardBg
+fakCard.BorderSizePixel = 0
+fakCard.ZIndex = 3
+fakCard.Parent = fakPage
+addCorner(fakCard, 10)
+local fakCardStroke = addStroke(fakCard, C.Border, 1)
+addPadding(fakCard, 14, 14, 14, 14)
+addSizeConstraint(fakCard, 300, 1200, 300, 2000)
+
+local fakTitle = Instance.new("TextLabel")
+fakTitle.Size = UDim2.new(1, 0, 0, 20)
+fakTitle.BackgroundTransparency = 1
+fakTitle.Text = "FAK — AI Module Prompt"
+fakTitle.TextColor3 = C.TextMain
+fakTitle.Font = Enum.Font.GothamBold
+fakTitle.TextSize = 14
+fakTitle.TextXAlignment = Enum.TextXAlignment.Left
+fakTitle.ZIndex = 4
+fakTitle.Parent = fakCard
+
+local fakSub = Instance.new("TextLabel")
+fakSub.Size = UDim2.new(1, 0, 0, 28)
+fakSub.Position = UDim2.new(0, 0, 0, 22)
+fakSub.BackgroundTransparency = 1
+fakSub.Text = "Copy this prompt for an AI so it writes standalone modules compatible with Gui.AddCategory and Load."
+fakSub.TextColor3 = C.TextSub
+fakSub.Font = Enum.Font.Gotham
+fakSub.TextSize = 11
+fakSub.TextWrapped = true
+fakSub.TextXAlignment = Enum.TextXAlignment.Left
+fakSub.ZIndex = 4
+fakSub.Parent = fakCard
+
+local fakPromptScroll = Instance.new("ScrollingFrame")
+fakPromptScroll.Size = UDim2.new(1, 0, 1, -104)
+fakPromptScroll.Position = UDim2.new(0, 0, 0, 56)
+fakPromptScroll.BackgroundColor3 = C.InputBg
+fakPromptScroll.BorderSizePixel = 0
+fakPromptScroll.ScrollBarThickness = 4
+fakPromptScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+fakPromptScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+fakPromptScroll.ZIndex = 4
+fakPromptScroll.Parent = fakCard
+addCorner(fakPromptScroll, 8)
+local fakPromptStroke = addStroke(fakPromptScroll, C.Border, 1)
+addPadding(fakPromptScroll, 8, 8, 10, 10)
+
+local fakPromptBox = Instance.new("TextBox")
+fakPromptBox.Size = UDim2.new(1, 0, 1, 0)
+fakPromptBox.AutomaticSize = Enum.AutomaticSize.Y
+fakPromptBox.BackgroundTransparency = 1
+fakPromptBox.MultiLine = true
+fakPromptBox.ClearTextOnFocus = false
+fakPromptBox.Text = AI_MODULE_PROMPT
+fakPromptBox.TextColor3 = C.TextMain
+fakPromptBox.Font = Enum.Font.Code
+fakPromptBox.TextSize = 11
+fakPromptBox.TextWrapped = true
+fakPromptBox.TextXAlignment = Enum.TextXAlignment.Left
+fakPromptBox.TextYAlignment = Enum.TextYAlignment.Top
+fakPromptBox.ZIndex = 5
+fakPromptBox.Parent = fakPromptScroll
+
+local copyPromptBtn = Instance.new("TextButton")
+copyPromptBtn.Size = UDim2.new(0, 130, 0, 32)
+copyPromptBtn.Position = UDim2.new(0, 0, 1, -36)
+copyPromptBtn.BackgroundColor3 = C.Accent
+copyPromptBtn.Text = "Copy Prompt"
+copyPromptBtn.TextColor3 = C.TextMain
+copyPromptBtn.Font = Enum.Font.GothamBold
+copyPromptBtn.TextSize = 11
+copyPromptBtn.AutoButtonColor = false
+copyPromptBtn.ZIndex = 4
+copyPromptBtn.Parent = fakCard
+addCorner(copyPromptBtn, 8)
+
+local restorePromptBtn = Instance.new("TextButton")
+restorePromptBtn.Size = UDim2.new(0, 120, 0, 32)
+restorePromptBtn.Position = UDim2.new(0, 138, 1, -36)
+restorePromptBtn.BackgroundColor3 = C.InputBg
+restorePromptBtn.Text = "Restore Prompt"
+restorePromptBtn.TextColor3 = C.TextSub
+restorePromptBtn.Font = Enum.Font.GothamSemibold
+restorePromptBtn.TextSize = 11
+restorePromptBtn.AutoButtonColor = false
+restorePromptBtn.ZIndex = 4
+restorePromptBtn.Parent = fakCard
+addCorner(restorePromptBtn, 8)
+addStroke(restorePromptBtn, C.Border, 1)
+
+local fakStatusLbl = Instance.new("TextLabel")
+fakStatusLbl.Size = UDim2.new(1, -268, 0, 32)
+fakStatusLbl.Position = UDim2.new(0, 266, 1, -36)
+fakStatusLbl.BackgroundTransparency = 1
+fakStatusLbl.Text = "Ready to copy."
+fakStatusLbl.TextColor3 = C.TextMuted
+fakStatusLbl.Font = Enum.Font.GothamSemibold
+fakStatusLbl.TextSize = 11
+fakStatusLbl.TextWrapped = true
+fakStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+fakStatusLbl.ZIndex = 4
+fakStatusLbl.Parent = fakCard
+
+copyPromptBtn.MouseButton1Click:Connect(function()
+	local clipboardFn = (getfenv and (getfenv() :: any).setclipboard) or (setclipboard :: any)
+	if type(clipboardFn) == "function" then
+		local ok = pcall(clipboardFn, fakPromptBox.Text)
+		if ok then
+			fakStatusLbl.Text = "Copied to clipboard!"
+			fakStatusLbl.TextColor3 = C.Success
+			return
+		end
+	end
+	fakPromptBox:CaptureFocus()
+	fakStatusLbl.Text = "Selected — press Ctrl+C / Cmd+C."
+	fakStatusLbl.TextColor3 = C.Accent
+end)
+
+restorePromptBtn.MouseButton1Click:Connect(function()
+	fakPromptBox.Text = AI_MODULE_PROMPT
+	fakStatusLbl.Text = "Default prompt restored."
+	fakStatusLbl.TextColor3 = C.TextMuted
+end)
+
+registerCategory("FAK", "🤖", fakPage, true)
+
+-- ==========================================
+-- 7. PAGE SETTINGS
+-- ==========================================
+local settingsPage = Instance.new("ScrollingFrame")
+settingsPage.Name = "SettingsPage"
+settingsPage.ScrollBarThickness = 4
+settingsPage.AutomaticCanvasSize = Enum.AutomaticSize.Y
+settingsPage.CanvasSize = UDim2.new(0, 0, 0, 0)
+
+local settingsCard = Instance.new("Frame")
+settingsCard.Size = UDim2.new(0.96, 0, 0, 244)
+settingsCard.BackgroundColor3 = C.CardBg
+settingsCard.BorderSizePixel = 0
+settingsCard.ZIndex = 3
+settingsCard.Parent = settingsPage
+addCorner(settingsCard, 10)
+local settingsCardStroke = addStroke(settingsCard, C.Border, 1)
+addPadding(settingsCard, 12, 12, 14, 14)
+
+local cardHeader = Instance.new("TextLabel")
+cardHeader.Size = UDim2.new(1, 0, 0, 20)
+cardHeader.BackgroundTransparency = 1
+cardHeader.Text = "Interface"
+cardHeader.TextColor3 = C.TextMain
+cardHeader.Font = Enum.Font.GothamBold
+cardHeader.TextSize = 13
+cardHeader.TextXAlignment = Enum.TextXAlignment.Left
+cardHeader.ZIndex = 4
+cardHeader.Parent = settingsCard
+
+local keyRow = Instance.new("Frame")
+keyRow.Size = UDim2.new(1, 0, 0, 48)
+keyRow.Position = UDim2.new(0, 0, 0, 28)
+keyRow.BackgroundTransparency = 1
+keyRow.ZIndex = 4
+keyRow.Parent = settingsCard
+
+local keyTitle = Instance.new("TextLabel")
+keyTitle.Size = UDim2.new(1, -120, 0, 18)
+keyTitle.Position = UDim2.new(0, 0, 0, 2)
+keyTitle.BackgroundTransparency = 1
+keyTitle.Text = "Toggle GUI keybind"
+keyTitle.TextColor3 = C.TextMain
+keyTitle.Font = Enum.Font.GothamSemibold
+keyTitle.TextSize = 12
+keyTitle.TextXAlignment = Enum.TextXAlignment.Left
+keyTitle.ZIndex = 5
+keyTitle.Parent = keyRow
+
+local keyDesc = Instance.new("TextLabel")
+keyDesc.Size = UDim2.new(1, -120, 0, 16)
+keyDesc.Position = UDim2.new(0, 0, 0, 22)
+keyDesc.BackgroundTransparency = 1
+keyDesc.Text = "Show or hide the window"
+keyDesc.TextColor3 = C.TextSub
+keyDesc.Font = Enum.Font.Gotham
+keyDesc.TextSize = 11
+keyDesc.TextXAlignment = Enum.TextXAlignment.Left
+keyDesc.ZIndex = 5
+keyDesc.Parent = keyRow
+
+local keybindBtn = Instance.new("TextButton")
+keybindBtn.Size = UDim2.new(0, 110, 0, 28)
+keybindBtn.Position = UDim2.new(1, -110, 0.5, -14)
+keybindBtn.BackgroundColor3 = C.InputBg
+keybindBtn.Text = toggleGuiKey.Name
+keybindBtn.TextColor3 = C.TextMain
+keybindBtn.Font = Enum.Font.GothamSemibold
+keybindBtn.TextSize = 11
+keybindBtn.AutoButtonColor = false
+keybindBtn.ZIndex = 5
+keybindBtn.Parent = keyRow
+addCorner(keybindBtn, 6)
+local keybindBtnStroke = addStroke(keybindBtn, C.Border, 1)
+
+local resetGuiBtn = Instance.new("TextButton")
+resetGuiBtn.Name = "ResetGuiBtn"
+resetGuiBtn.Size = UDim2.new(1, 0, 0, 32)
+resetGuiBtn.Position = UDim2.new(0, 0, 0, 86)
+resetGuiBtn.BackgroundColor3 = C.Danger
+resetGuiBtn.Text = "Reset GUI (relance, efface les modules)"
+resetGuiBtn.TextColor3 = C.TextMain
+resetGuiBtn.Font = Enum.Font.GothamBold
+resetGuiBtn.TextSize = 11
+resetGuiBtn.AutoButtonColor = false
+resetGuiBtn.ZIndex = 5
+resetGuiBtn.Parent = settingsCard
+addCorner(resetGuiBtn, 7)
+
+local settingsExtra: any = {}
+do
+	local keepRow = Instance.new("Frame")
+	keepRow.Size = UDim2.new(1, 0, 0, 36)
+	keepRow.Position = UDim2.new(0, 0, 0, 124)
+	keepRow.BackgroundTransparency = 1
+	keepRow.ZIndex = 4
+	keepRow.Parent = settingsCard
+
+	local keepTitle = Instance.new("TextLabel")
+	keepTitle.Size = UDim2.new(1, -120, 0, 18)
+	keepTitle.BackgroundTransparency = 1
+	keepTitle.Text = "Keep modules on relaunch"
+	keepTitle.TextColor3 = C.TextMain
+	keepTitle.Font = Enum.Font.GothamSemibold
+	keepTitle.TextSize = 12
+	keepTitle.TextXAlignment = Enum.TextXAlignment.Left
+	keepTitle.ZIndex = 5
+	keepTitle.Parent = keepRow
+
+	local keepDesc = Instance.new("TextLabel")
+	keepDesc.Size = UDim2.new(1, -120, 0, 14)
+	keepDesc.Position = UDim2.new(0, 0, 0, 20)
+	keepDesc.BackgroundTransparency = 1
+	keepDesc.Text = "Reload added modules at next launch"
+	keepDesc.TextColor3 = C.TextSub
+	keepDesc.Font = Enum.Font.Gotham
+	keepDesc.TextSize = 10
+	keepDesc.TextXAlignment = Enum.TextXAlignment.Left
+	keepDesc.ZIndex = 5
+	keepDesc.Parent = keepRow
+
+	local keepBtn = Instance.new("TextButton")
+	keepBtn.Size = UDim2.new(0, 110, 0, 28)
+	keepBtn.Position = UDim2.new(1, -110, 0.5, -14)
+	keepBtn.Font = Enum.Font.GothamBold
+	keepBtn.TextSize = 11
+	keepBtn.AutoButtonColor = false
+	keepBtn.ZIndex = 5
+	keepBtn.Parent = keepRow
+	addCorner(keepBtn, 6)
+	local keepBtnStroke = addStroke(keepBtn, C.Border, 1)
+
+	local diagBtn = Instance.new("TextButton")
+	diagBtn.Size = UDim2.new(1, 0, 0, 28)
+	diagBtn.Position = UDim2.new(0, 0, 0, 166)
+	diagBtn.Text = "Print diagnostics (console)"
+	diagBtn.Font = Enum.Font.GothamSemibold
+	diagBtn.TextSize = 11
+	diagBtn.AutoButtonColor = false
+	diagBtn.ZIndex = 5
+	diagBtn.Parent = settingsCard
+	addCorner(diagBtn, 7)
+	local diagBtnStroke = addStroke(diagBtn, C.Border, 1)
+
+	settingsExtra.refresh = function()
+		keepTitle.TextColor3 = C.TextMain
+		keepDesc.TextColor3 = C.TextSub
+		keepBtn.Text = keepModules and "ON" or "OFF"
+		keepBtn.BackgroundColor3 = keepModules and C.Success or C.InputBg
+		keepBtn.TextColor3 = keepModules and C.TextMain or C.TextSub
+		keepBtnStroke.Color = C.Border
+		diagBtn.BackgroundColor3 = C.InputBg
+		diagBtn.TextColor3 = C.TextSub
+		diagBtnStroke.Color = C.Border
+	end
+	settingsExtra.refresh()
+
+	keepBtn.MouseButton1Click:Connect(function()
+		keepModules = not keepModules
+		settingsExtra.refresh()
+		saveSessionState()
+		dlog("Keep modules on relaunch : %s (%d module(s) en mémoire)", keepModules and "ON" or "OFF", countKeys(savedModules))
+	end)
+
+	diagBtn.MouseButton1Click:Connect(printDiagnostics)
+end
+
+local resizeHint = Instance.new("TextLabel")
+resizeHint.Size = UDim2.new(1, 0, 0, 20)
+resizeHint.Position = UDim2.new(0, 0, 1, -20)
+resizeHint.BackgroundTransparency = 1
+resizeHint.Text = "Tip: Drag edges to resize, click avatar bottom-left for account info."
+resizeHint.TextColor3 = C.TextMuted
+resizeHint.Font = Enum.Font.Gotham
+resizeHint.TextSize = 10
+resizeHint.TextXAlignment = Enum.TextXAlignment.Left
+resizeHint.ZIndex = 4
+resizeHint.Parent = settingsCard
+
+registerCategory("Settings", "⚙", settingsPage, true)
+
+-- ==========================================
+-- 8. APPLICATION DU THÈME & API LIVE
+-- ==========================================
+local loadCardStroke: UIStroke
+local scriptBoxStroke: UIStroke
+
+local function applyCurrentTheme()
+	window.BackgroundColor3 = C.WindowBg
+	windowStroke.Color = C.Border
+	sidebar.BackgroundColor3 = C.SidebarBg
+	sidebarRightCover.BackgroundColor3 = C.SidebarBg
+	sidebarDivider.BackgroundColor3 = C.Border
+	profileCard.BackgroundColor3 = C.CardBg
+	profileCardStroke.Color = C.Border
+	avatarImg.BackgroundColor3 = C.InputBg
+	avatarStroke.Color = C.Border
+	profileName.TextColor3 = C.TextMain
+	profileSub.TextColor3 = C.TextMuted
+	sectionTitle.TextColor3 = C.TextMain
+	closeBtn.TextColor3 = C.TextSub
+	for _, tile in ipairs(brandTiles) do
+		tile.BackgroundColor3 = C.Accent
+	end
+	brandTitle.TextColor3 = C.TextMain
+
+	profileMenu.BackgroundColor3 = C.CardBg
+	profileMenuStroke.Color = C.Accent
+	menuAvatar.BackgroundColor3 = C.InputBg
+	menuAvatarStroke.Color = C.Border
+	menuDisplayName.TextColor3 = C.TextMain
+	menuBadge.TextColor3 = C.TextMuted
+	closeProfileMenuBtn.BackgroundColor3 = C.InputBg
+	closeProfileMenuBtn.TextColor3 = C.TextSub
+	infoBox.BackgroundColor3 = C.InputBg
+	infoBoxStroke.Color = C.Border
+	infoText.TextColor3 = C.TextSub
+
+	fakCard.BackgroundColor3 = C.CardBg
+	fakCardStroke.Color = C.Border
+	fakTitle.TextColor3 = C.TextMain
+	fakSub.TextColor3 = C.TextSub
+	fakPromptScroll.BackgroundColor3 = C.InputBg
+	fakPromptStroke.Color = C.Border
+	fakPromptBox.TextColor3 = C.TextMain
+	copyPromptBtn.BackgroundColor3 = C.Accent
+	copyPromptBtn.TextColor3 = C.TextMain
+	restorePromptBtn.BackgroundColor3 = C.InputBg
+	restorePromptBtn.TextColor3 = C.TextSub
+
+	settingsCard.BackgroundColor3 = C.CardBg
+	settingsCardStroke.Color = C.Border
+	cardHeader.TextColor3 = C.TextMain
+	keyTitle.TextColor3 = C.TextMain
+	keyDesc.TextColor3 = C.TextSub
+	keybindBtn.BackgroundColor3 = C.InputBg
+	keybindBtnStroke.Color = C.Border
+	keybindBtn.TextColor3 = C.TextMain
+	resetGuiBtn.BackgroundColor3 = C.Danger
+	resetGuiBtn.TextColor3 = C.TextMain
+	resizeHint.TextColor3 = C.TextMuted
+	if settingsExtra.refresh then
+		settingsExtra.refresh()
+	end
+
+	if loadCardStroke then
+		loadCardStroke.Color = C.Border
+	end
+	if scriptBoxStroke then
+		scriptBoxStroke.Color = C.Border
+	end
+
+	refreshTabVisuals()
+	-- sinon le mode Rainbow recrée les boutons Unload en boucle et les clics sont perdus
+	local listKey = tostring(C.CardBg) .. tostring(C.Border) .. tostring(C.TextMain) .. tostring(C.Danger)
+	if refreshLoadedModulesList and window:GetAttribute("ListColors") ~= listKey then
+		window:SetAttribute("ListColors", listKey)
+		refreshLoadedModulesList()
+	end
+end
+
+local colorsProxy: any = setmetatable({}, {
+	__index = function(_, k: string)
+		return C[k]
+	end,
+	__newindex = function(_, k: string, v: any)
+		if typeof(v) == "Color3" then
+			C[k] = v
+			applyCurrentTheme()
+		end
+	end,
+})
+
+local currentExecutingSource: string? = nil
+
+local guiApi: any = nil
+guiApi = {
+	Window = window,
+	Body = bodyFrame,
+	Colors = colorsProxy :: any,
+	Diagnostics = printDiagnostics,
+	ApplyTheme = function()
+		applyCurrentTheme()
+	end,
+	AddCategory = function(name: string, iconChar: string?, buildFn: ((Frame) -> ())?, onUnload: (() -> ())?)
+		if navTabs[name] then
+			unloadCategory(name)
+		end
+		if type(onUnload) == "function" then
+			-- affecté après l'enregistrement
+		else
+			dwarn("AddCategory '%s' : pas de onUnload (le bouton Unload ne pourra pas nettoyer le module)", name)
+		end
+		local page = Instance.new("Frame")
+		page.Name = name .. "Page"
+		if type(buildFn) == "function" then
+			Tracked.clean(name)
+			local items: { any } = {}
+			Tracked.list[name] = items
+			local ok, err = pcall(buildFn :: any, page, function(item: any)
+				table.insert(items, item)
+				return item
+			end)
+			if not ok then
+				Tracked.clean(name)
+				page:Destroy()
+				error(err, 0)
+			end
+		end
+		local fresh = Tracked.list[name]
+		Tracked.list[name] = nil
+		registerCategory(name, iconChar or "◆", page, true)
+		Tracked.list[name] = fresh
+		if type(onUnload) == "function" then
+			moduleCleanupCallbacks[name] = onUnload
+		else
+			moduleCleanupCallbacks[name] = nil :: any
+		end
+		if currentExecutingSource and #currentExecutingSource > 0 then
+			savedModules[name] = {
+				code = currentExecutingSource,
+				icon = iconChar or "◆",
+			}
+			saveSessionState()
+		end
+		dlog("AddCategory '%s' OK (sauvegardé : %s)", name, tostring(currentExecutingSource ~= nil))
+		selectTab(name)
+		return page
+	end,
+	UnloadCategory = function(name: string): boolean
+		return unloadCategory(name)
+	end,
+	SelectTab = function(name: string)
+		selectTab(name)
+	end,
+}
+
+shared.GuiLoader = guiApi
+
+local loadPage = Instance.new("ScrollingFrame")
+loadPage.Name = "LoadPage"
+loadPage.ScrollBarThickness = 4
+loadPage.AutomaticCanvasSize = Enum.AutomaticSize.None
+loadPage.CanvasSize = UDim2.new(0, 0, 0, 426) -- garantit 120 px mini pour le script
+
+local loadCard = Instance.new("Frame")
+loadCard.Size = UDim2.new(0.96, 0, 1, 0)
+loadCard.BackgroundColor3 = C.CardBg
+loadCard.BorderSizePixel = 0
+loadCard.ZIndex = 3
+loadCard.Parent = loadPage
+addCorner(loadCard, 10)
+loadCardStroke = addStroke(loadCard, C.Border, 1)
+addPadding(loadCard, 14, 14, 14, 14)
+addSizeConstraint(loadCard, 300, 1200, 426, 2000)
+
+local loadTitle = Instance.new("TextLabel")
+loadTitle.Size = UDim2.new(1, 0, 0, 20)
+loadTitle.BackgroundTransparency = 1
+loadTitle.Text = "Live Script & Category Loader"
+loadTitle.TextColor3 = C.TextMain
+loadTitle.Font = Enum.Font.GothamBold
+loadTitle.TextSize = 14
+loadTitle.TextXAlignment = Enum.TextXAlignment.Left
+loadTitle.ZIndex = 4
+loadTitle.Parent = loadCard
+
+local loadSub = Instance.new("TextLabel")
+loadSub.Size = UDim2.new(1, 0, 0, 28)
+loadSub.Position = UDim2.new(0, 0, 0, 22)
+loadSub.BackgroundTransparency = 1
+loadSub.Text = "Paste Luau code below to run while open (ex: Gui.AddCategory(...))."
+loadSub.TextColor3 = C.TextSub
+loadSub.Font = Enum.Font.Gotham
+loadSub.TextSize = 11
+loadSub.TextWrapped = true
+loadSub.TextXAlignment = Enum.TextXAlignment.Left
+loadSub.ZIndex = 4
+loadSub.Parent = loadCard
+
+local loadedModsFrame = Instance.new("Frame")
+loadedModsFrame.Size = UDim2.new(1, 0, 0, 118)
+loadedModsFrame.Position = UDim2.new(0, 0, 1, -162)
+loadedModsFrame.BackgroundColor3 = C.InputBg
+loadedModsFrame.BorderSizePixel = 0
+loadedModsFrame.ZIndex = 4
+loadedModsFrame.Parent = loadCard
+addCorner(loadedModsFrame, 8)
+addStroke(loadedModsFrame, C.Border, 1)
+addPadding(loadedModsFrame, 6, 6, 8, 8)
+
+local loadedModsHeader = Instance.new("TextLabel")
+loadedModsHeader.Size = UDim2.new(1, -76, 0, 18)
+loadedModsHeader.BackgroundTransparency = 1
+loadedModsHeader.Text = "Loaded Modules (0)"
+loadedModsHeader.TextColor3 = C.TextMain
+loadedModsHeader.Font = Enum.Font.GothamBold
+loadedModsHeader.TextSize = 11
+loadedModsHeader.TextXAlignment = Enum.TextXAlignment.Left
+loadedModsHeader.ZIndex = 5
+loadedModsHeader.Parent = loadedModsFrame
+
+local refreshModsBtn = Instance.new("TextButton")
+refreshModsBtn.Size = UDim2.new(0, 68, 0, 18)
+refreshModsBtn.Position = UDim2.new(1, -68, 0, 0)
+refreshModsBtn.BackgroundColor3 = C.CardBg
+refreshModsBtn.Text = "Refresh"
+refreshModsBtn.TextColor3 = C.TextMain
+refreshModsBtn.Font = Enum.Font.GothamSemibold
+refreshModsBtn.TextSize = 10
+refreshModsBtn.ZIndex = 5
+refreshModsBtn.Parent = loadedModsFrame
+addCorner(refreshModsBtn, 5)
+addStroke(refreshModsBtn, C.Border, 1)
+
+local loadedModsScroll = Instance.new("ScrollingFrame")
+loadedModsScroll.Size = UDim2.new(1, 0, 1, -22)
+loadedModsScroll.Position = UDim2.new(0, 0, 0, 22)
+loadedModsScroll.BackgroundTransparency = 1
+loadedModsScroll.BorderSizePixel = 0
+loadedModsScroll.ScrollBarThickness = 3
+loadedModsScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+loadedModsScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+loadedModsScroll.ZIndex = 5
+loadedModsScroll.Parent = loadedModsFrame
+
+local loadedModsLayout = Instance.new("UIListLayout")
+loadedModsLayout.Padding = UDim.new(0, 4)
+loadedModsLayout.Parent = loadedModsScroll
+
+refreshLoadedModulesList = function()
+	for _, child in ipairs(loadedModsScroll:GetChildren()) do
+		if child:IsA("Frame") then
+			child:Destroy()
+		end
+	end
+
+	local names: { string } = {}
+	for tabName in pairs(navTabs) do
+		if not PROTECTED_TABS[tabName] then
+			table.insert(names, tabName)
+		end
+	end
+	table.sort(names)
+	loadedModsHeader.Text = string.format("Loaded Modules (%d)", #names)
+
+	for _, modName in ipairs(names) do
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, -4, 0, 26)
+		row.BackgroundColor3 = C.CardBg
+		row.BorderSizePixel = 0
+		row.ZIndex = 6
+		row.Parent = loadedModsScroll
+		addCorner(row, 6)
+		addStroke(row, C.Border, 1)
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, -82, 1, 0)
+		lbl.Position = UDim2.new(0, 8, 0, 0)
+		lbl.BackgroundTransparency = 1
+		lbl.Text = modName
+		lbl.TextColor3 = C.TextMain
+		lbl.Font = Enum.Font.GothamSemibold
+		lbl.TextSize = 11
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextTruncate = Enum.TextTruncate.AtEnd
+		lbl.ZIndex = 7
+		lbl.Parent = row
+
+		local unloadBtn = Instance.new("TextButton")
+		unloadBtn.Size = UDim2.new(0, 68, 0, 18)
+		unloadBtn.Position = UDim2.new(1, -74, 0.5, -9)
+		unloadBtn.BackgroundColor3 = C.Danger
+		unloadBtn.Text = "Unload"
+		unloadBtn.TextColor3 = C.TextMain
+		unloadBtn.Font = Enum.Font.GothamBold
+		unloadBtn.TextSize = 10
+		unloadBtn.ZIndex = 7
+		unloadBtn.Parent = row
+		addCorner(unloadBtn, 5)
+
+		unloadBtn.MouseButton1Click:Connect(function()
+			unloadCategory(modName)
+		end)
+	end
+end
+
+refreshModsBtn.MouseButton1Click:Connect(refreshLoadedModulesList)
+
+local scriptBoxFrame = Instance.new("ScrollingFrame")
+scriptBoxFrame.Size = UDim2.new(1, 0, 1, -278)
+scriptBoxFrame.Position = UDim2.new(0, 0, 0, 56)
+scriptBoxFrame.BackgroundColor3 = C.InputBg
+scriptBoxFrame.BorderSizePixel = 0
+scriptBoxFrame.ScrollBarThickness = 4
+scriptBoxFrame.AutomaticCanvasSize = Enum.AutomaticSize.None
+scriptBoxFrame.ScrollingDirection = Enum.ScrollingDirection.Y
+scriptBoxFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+scriptBoxFrame.ZIndex = 4
+scriptBoxFrame.Parent = loadCard
+addCorner(scriptBoxFrame, 8)
+scriptBoxStroke = addStroke(scriptBoxFrame, C.Border, 1)
+addPadding(scriptBoxFrame, 8, 8, 10, 10)
+
+local liveCodeInput = Instance.new("TextBox")
+liveCodeInput.Size = UDim2.new(1, -8, 1, 0)
+liveCodeInput.BackgroundTransparency = 1
+liveCodeInput.MultiLine = true
+liveCodeInput.ClearTextOnFocus = false
+liveCodeInput.PlaceholderText = 'Gui.AddCategory("Mon Module", "🧪", function(page) end)'
+liveCodeInput.PlaceholderColor3 = C.TextMuted
+liveCodeInput.Text = ""
+liveCodeInput.TextColor3 = C.TextMain
+liveCodeInput.Font = Enum.Font.Code
+liveCodeInput.TextSize = 12
+liveCodeInput.TextWrapped = true
+liveCodeInput.TextXAlignment = Enum.TextXAlignment.Left
+liveCodeInput.TextYAlignment = Enum.TextYAlignment.Top
+liveCodeInput.ZIndex = 5
+liveCodeInput.Parent = scriptBoxFrame
+
+do
+	local function fit()
+		local h = math.max(liveCodeInput.TextBounds.Y + 16, scriptBoxFrame.AbsoluteSize.Y - 16)
+		liveCodeInput.Size = UDim2.new(1, -8, 0, h)
+		scriptBoxFrame.CanvasSize = UDim2.new(0, 0, 0, h + 16)
+	end
+	liveCodeInput:GetPropertyChangedSignal("TextBounds"):Connect(fit)
+	scriptBoxFrame:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)
+	task.defer(fit)
+end
+
+local executeCodeBtn = Instance.new("TextButton")
+executeCodeBtn.Size = UDim2.new(0, 145, 0, 34)
+executeCodeBtn.Position = UDim2.new(0, 0, 1, -38)
+executeCodeBtn.BackgroundColor3 = C.Accent
+executeCodeBtn.Text = "Execute Live Code"
+executeCodeBtn.TextColor3 = C.TextMain
+executeCodeBtn.Font = Enum.Font.GothamBold
+executeCodeBtn.TextSize = 12
+executeCodeBtn.ZIndex = 5
+executeCodeBtn.Parent = loadCard
+addCorner(executeCodeBtn, 8)
+
+local clearCodeBtn = Instance.new("TextButton")
+clearCodeBtn.Size = UDim2.new(0, 76, 0, 34)
+clearCodeBtn.Position = UDim2.new(0, 153, 1, -38)
+clearCodeBtn.BackgroundColor3 = C.InputBg
+clearCodeBtn.Text = "Clear"
+clearCodeBtn.TextColor3 = C.TextSub
+clearCodeBtn.Font = Enum.Font.GothamSemibold
+clearCodeBtn.TextSize = 12
+clearCodeBtn.ZIndex = 5
+clearCodeBtn.Parent = loadCard
+addCorner(clearCodeBtn, 8)
+addStroke(clearCodeBtn, C.Border, 1)
+
+local loadStatusLbl = Instance.new("TextLabel")
+loadStatusLbl.Size = UDim2.new(1, -240, 0, 34)
+loadStatusLbl.Position = UDim2.new(0, 238, 1, -38)
+loadStatusLbl.BackgroundTransparency = 1
+loadStatusLbl.Text = "Ready."
+loadStatusLbl.TextColor3 = C.TextMuted
+loadStatusLbl.Font = Enum.Font.GothamSemibold
+loadStatusLbl.TextSize = 11
+loadStatusLbl.TextWrapped = true
+loadStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+loadStatusLbl.ZIndex = 5
+loadStatusLbl.Parent = loadCard
+
+local function executeLiveChunk(sourceText: string): (boolean, string)
+	local trimmed = (string.gsub(sourceText, "^%s*(.-)%s*$", "%1"))
+	if trimmed == "" then
+		return false, "Empty code."
+	end
+	local loaderFn = (getfenv and (getfenv() :: any).loadstring) or (loadstring :: any)
+	if type(loaderFn) ~= "function" then
+		return false, "loadstring unavailable."
+	end
+	local compiled, compileErr = loaderFn(trimmed)
+	if not compiled then
+		return false, "Syntax error: " .. tostring(compileErr)
+	end
+	if setfenv then
+		local env: { [string]: any } = setmetatable({
+			Gui = guiApi,
+			AddCategory = guiApi.AddCategory,
+			UnloadCategory = guiApi.UnloadCategory,
+			SelectTab = guiApi.SelectTab,
+			addCorner = addCorner,
+			addStroke = addStroke,
+			addPadding = addPadding,
+			addSizeConstraint = addSizeConstraint,
+		}, { __index = getfenv() }) :: any
+		setfenv(compiled, env)
+	end
+	currentExecutingSource = trimmed
+	local ok, runErr = pcall(compiled)
+	currentExecutingSource = nil
+	if not ok then
+		return false, "Runtime error: " .. tostring(runErr)
+	end
+	return true, "Executed successfully."
+end
+
+executeCodeBtn.MouseButton1Click:Connect(function()
+	local ok, msg = executeLiveChunk(liveCodeInput.Text)
+	if ok then
+		dlog("Execute Live Code : %s", msg)
+	else
+		dwarn("Execute Live Code : %s", msg)
+	end
+	loadStatusLbl.Text = msg
+	loadStatusLbl.TextColor3 = ok and C.Success or C.Danger
+	if refreshLoadedModulesList then
+		task.defer(refreshLoadedModulesList)
+	end
+end)
+
+clearCodeBtn.MouseButton1Click:Connect(function()
+	liveCodeInput.Text = ""
+	loadStatusLbl.Text = "Cleared."
+	loadStatusLbl.TextColor3 = C.TextMuted
+end)
+
+registerCategory("Load", "📥", loadPage, true)
+if refreshLoadedModulesList then
+	refreshLoadedModulesList()
+end
+
+-- ==========================================
+-- 9. EVENTS, RESET PROPRE & DRAG/RESIZE
+-- ==========================================
+profileCard.MouseButton1Click:Connect(function()
+	profileMenu.Visible = not profileMenu.Visible
+end)
+closeProfileMenuBtn.MouseButton1Click:Connect(function()
+	profileMenu.Visible = false
+end)
+
+local listeningForKey = false
+keybindBtn.MouseButton1Click:Connect(function()
+	listeningForKey = true
+	keybindBtn.Text = "Press key..."
+end)
+
+UserInputService.InputBegan:Connect(function(input: InputObject, processed: boolean)
+	if listeningForKey and input.UserInputType == Enum.UserInputType.Keyboard then
+		if input.KeyCode ~= Enum.KeyCode.Unknown then
+			toggleGuiKey = input.KeyCode
+			keybindBtn.Text = toggleGuiKey.Name
+		end
+		listeningForKey = false
+		return
+	end
+	if not processed and input.KeyCode == toggleGuiKey then
+		window.Visible = not window.Visible
+	end
+end)
+
+resetGuiBtn.MouseButton1Click:Connect(function()
+	dlog("Reset GUI demandé")
+	runAllCleanups("Reset")
+	table.clear(savedModules)
+
+	-- Prépare la relance : source + loadstring, sinon clone du script
+	local chunk, clone = nil, nil
+	local source = resolveReloadSource()
+	local loaderFn = (getfenv and (getfenv() :: any).loadstring) or (loadstring :: any)
+	if source and type(loaderFn) == "function" then
+		chunk = loaderFn(source)
+	end
+	if not chunk then
+		pcall(function()
+			if script:IsA("LocalScript") and script.Parent then
+				clone = script:Clone()
+			end
+		end)
+	end
+	if chunk or clone then
+		ModuleFile.delete()
+		if globalStore then
+			globalStore[MODULES_KEY] = {}
+			globalStore[BOOT_LOCK_KEY] = nil -- sinon la relance est ignorée
+		end
+		if shared.GuiLoader == guiApi then
+			shared.GuiLoader = nil
+		end
+		screenGui:Destroy()
+		if chunk then
+			task.spawn(chunk)
+		else
+			clone.Parent = script.Parent
+			script.Disabled = true
+		end
+		return
+	end
+	dwarn("Relance impossible (renseigne SOURCE_URL) : réinitialisation sur place")
+
+	for tabName in pairs(navTabs) do
+		if not PROTECTED_TABS[tabName] then
+			unloadCategory(tabName)
+		end
+	end
+
+	for k, v in pairs(DEFAULT_COLORS) do
+		C[k] = v
+	end
+
+	profileMenu.Visible = false
+	fakPromptBox.Text = AI_MODULE_PROMPT
+	fakStatusLbl.Text = "Ready to copy."
+	liveCodeInput.Text = ""
+	loadStatusLbl.Text = "Ready."
+	loadStatusLbl.TextColor3 = C.TextMuted
+
+	window.Size = UDim2.new(0, DEFAULT_WIDTH, 0, DEFAULT_HEIGHT)
+	window.Position = UDim2.new(0.5, -DEFAULT_WIDTH / 2, 0.5, -DEFAULT_HEIGHT / 2)
+	window.Visible = true
+	windowStroke.Thickness = 1.5
+
+	applyCurrentTheme()
+	saveSessionState()
+	ModuleFile.delete()
+	selectTab("FAK")
+end)
+
+closeBtn.MouseButton1Click:Connect(function()
+	runAllCleanups("Close")
+	if shared.GuiLoader == guiApi then
+		shared.GuiLoader = nil
+	end
+	screenGui:Destroy()
+end)
+
+local teleportConn = player.OnTeleport:Connect(function(state: any)
+	if tostring(state) == "Enum.TeleportState.Started" then
+		dlog("Téléport détecté : armement du rechargement")
+		armTeleportReloadSilent() -- seul point d'armement
+	end
+end)
+
+screenGui.Destroying:Connect(function()
+	runAllCleanups("Destroy")
+	if teleportConn.Connected then
+		teleportConn:Disconnect()
+	end
+end)
+
+-- Drag & Resize (8 bords)
+local isDraggingWindow = false
+local isResizingWindow = false
+local resizeDir = ""
+local dragStart = Vector3.zero
+local startPos = UDim2.new()
+local startSize = Vector2.zero
+
+do
+	local function beginDrag(input: InputObject)
+		if isResizingWindow then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			isDraggingWindow = true
+			dragStart = input.Position
+			startPos = window.Position
+		end
+	end
+	topBar.InputBegan:Connect(beginDrag)
+	brandFrame.InputBegan:Connect(beginDrag)
+end
+
+local function createResizeHandle(name: string, dir: string, size: UDim2, pos: UDim2)
+	local handle = Instance.new("TextButton")
+	handle.Name = name
+	handle.Size = size
+	handle.Position = pos
+	handle.BackgroundTransparency = 1
+	handle.Text = ""
+	handle.AutoButtonColor = false
+	handle.ZIndex = 10
+	handle.Parent = window
+
+	handle.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			isResizingWindow = true
+			isDraggingWindow = false
+			resizeDir = dir
+			dragStart = input.Position
+			startPos = window.Position
+			startSize = window.AbsoluteSize
+		end
+	end)
+end
+
+local edge = 6
+local corner = 12
+createResizeHandle("ResizeRight", "E", UDim2.new(0, edge, 1, -corner * 2), UDim2.new(1, -edge, 0, corner))
+createResizeHandle("ResizeLeft", "W", UDim2.new(0, edge, 1, -corner * 2), UDim2.new(0, 0, 0, corner))
+createResizeHandle("ResizeBottom", "S", UDim2.new(1, -corner * 2, 0, edge), UDim2.new(0, corner, 1, -edge))
+createResizeHandle("ResizeTop", "N", UDim2.new(1, -corner * 2, 0, edge), UDim2.new(0, corner, 0, 0))
+createResizeHandle("ResizeSE", "SE", UDim2.new(0, corner, 0, corner), UDim2.new(1, -corner, 1, -corner))
+createResizeHandle("ResizeSW", "SW", UDim2.new(0, corner, 0, corner), UDim2.new(0, 0, 1, -corner))
+createResizeHandle("ResizeNE", "NE", UDim2.new(0, corner, 0, corner), UDim2.new(1, -corner, 0, 0))
+createResizeHandle("ResizeNW", "NW", UDim2.new(0, corner, 0, corner), UDim2.new(0, 0, 0, 0))
+
+UserInputService.InputChanged:Connect(function(input: InputObject)
+	if input.UserInputType ~= Enum.UserInputType.MouseMovement
+		and input.UserInputType ~= Enum.UserInputType.Touch then
+		return
+	end
+	local delta = input.Position - dragStart
+	if isResizingWindow then
+		local newW = startSize.X
+		local newH = startSize.Y
+		local offsetX = startPos.X.Offset
+		local offsetY = startPos.Y.Offset
+		if string.find(resizeDir, "E", 1, true) then
+			newW = math.clamp(startSize.X + delta.X, MIN_WIDTH, MAX_WIDTH)
+		end
+		if string.find(resizeDir, "S", 1, true) then
+			newH = math.clamp(startSize.Y + delta.Y, MIN_HEIGHT, MAX_HEIGHT)
+		end
+		if string.find(resizeDir, "W", 1, true) then
+			local candidateW = math.clamp(startSize.X - delta.X, MIN_WIDTH, MAX_WIDTH)
+			offsetX = startPos.X.Offset + (startSize.X - candidateW)
+			newW = candidateW
+		end
+		if string.find(resizeDir, "N", 1, true) then
+			local candidateH = math.clamp(startSize.Y - delta.Y, MIN_HEIGHT, MAX_HEIGHT)
+			offsetY = startPos.Y.Offset + (startSize.Y - candidateH)
+			newH = candidateH
+		end
+		window.Size = UDim2.new(0, newW, 0, newH)
+		window.Position = UDim2.new(startPos.X.Scale, offsetX, startPos.Y.Scale, offsetY)
+	elseif isDraggingWindow then
+		window.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input: InputObject)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		isDraggingWindow = false
+		isResizingWindow = false
+		resizeDir = ""
+	end
+end)
+
+-- Restauration modules & thème après relance
+if keepModules then
+	local wanted: { [string]: boolean } = {}
+	local toRun: { string } = {}
+	local seenCode: { [string]: boolean } = {}
+	for modName, modData in pairs(savedModules) do
+		if not PROTECTED_TABS[modName] and type(modData.code) == "string" then
+			wanted[modName] = true
+			if not seenCode[modData.code] then
+				seenCode[modData.code] = true
+				table.insert(toRun, modData.code)
+			end
+		end
+	end
+	dlog("Restauration : %d module(s), %d script(s) à relancer", countKeys(wanted), #toRun)
+	for _, code in ipairs(toRun) do
+		local ok, msg = executeLiveChunk(code)
+		if ok then
+			dlog("Restauration : script OK")
+		else
+			dwarn("Restauration : échec — %s", msg)
+		end
+		-- retire les onglets recréés par ce script mais déchargés avant (script multi-onglets)
+		local stale: { string } = {}
+		for tabName in pairs(navTabs) do
+			if not PROTECTED_TABS[tabName] and not wanted[tabName] then
+				table.insert(stale, tabName)
+			end
+		end
+		for _, tabName in ipairs(stale) do
+			dlog("Restauration : '%s' avait été déchargé, retiré", tabName)
+			unloadCategory(tabName)
+		end
+	end
+	-- modules dont le script a échoué : on les oublie (sinon fantômes impossibles à décharger)
+	for modName in pairs(wanted) do
+		if not navTabs[modName] then
+			dwarn("Restauration : '%s' non recréé, supprimé de la sauvegarde", modName)
+			savedModules[modName] = nil
+		end
+	end
+	saveSessionState()
+else
+	dlog("Restauration ignorée (keepModules = OFF)")
+end
+
+applyCurrentTheme()
+
+do
+	local function clip(inst: Instance)
+		if inst:IsA("TextLabel") or inst:IsA("TextButton") then
+			inst.TextTruncate = Enum.TextTruncate.AtEnd
+		end
+	end
+	for _, inst in ipairs(window:GetDescendants()) do
+		clip(inst)
+	end
+	window.DescendantAdded:Connect(clip)
+end
+
+selectTab("FAK")
+
+dlog("Panel prêt")
+printDiagnostics()
